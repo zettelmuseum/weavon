@@ -1,0 +1,161 @@
+name: Weavon Android ARM64 (static)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "27 4 * * 1"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: weavon-android-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build static AArch64 binary
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      TARGET: aarch64-unknown-linux-musl
+      RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+
+    steps:
+      - name: Check out this build repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out upstream Weavon
+        uses: actions/checkout@v4
+        with:
+          repository: weavon/weavon
+          ref: main
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Record upstream revision
+        shell: bash
+        run: echo "UPSTREAM_SHA=$(git -C source rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      # Keep the cross executable between runs; its version is part of the key.
+      - name: Cache cross
+        id: cross-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cross
+          key: cross-0.2.5-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install cross
+        if: steps.cross-cache.outputs.cache-hit != 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross@0.2.5
+
+      # Caches Cargo's registry, git checkouts and the complete compiled target
+      # directory. The lockfile and target are part of the generated cache key.
+      - name: Cache Rust dependencies and build output
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            source -> source/target
+          shared-key: android-aarch64-musl-dist
+          cache-on-failure: true
+
+      - name: Check Docker
+        run: docker info
+
+      - name: Build
+        working-directory: source
+        run: |
+          cross build --locked --profile dist --target "$TARGET" \
+            -p weavon-cli --bin weavon
+
+      # Cross has QEMU support for this target. This checks that the produced
+      # executable actually starts, rather than only checking its ELF header.
+      - name: Run the ARM64 binary under QEMU
+        working-directory: source
+        run: |
+          cross run --locked --profile dist --target "$TARGET" \
+            -p weavon-cli --bin weavon -- --version
+
+      - name: Verify static ELF and 16 KiB LOAD alignment
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/$TARGET/dist/weavon"
+          test -s "$BIN"
+          file "$BIN"
+          readelf -h "$BIN" | grep -q 'Machine:.*AArch64'
+
+          if readelf -lW "$BIN" | grep -q 'INTERP'; then
+            echo "ERROR: the binary contains a PT_INTERP program header."
+            exit 1
+          fi
+
+          if readelf -d "$BIN" 2>&1 | grep -q '(NEEDED)'; then
+            echo "ERROR: the binary has dynamic library dependencies."
+            exit 1
+          fi
+
+          mapfile -t LOAD_ALIGNMENTS < <(readelf -lW "$BIN" | awk '$1 == "LOAD" { print $NF }')
+          test "${#LOAD_ALIGNMENTS[@]}" -gt 0
+          for alignment in "${LOAD_ALIGNMENTS[@]}"; do
+            value=$((16#${alignment#0x}))
+            if (( value < 16384 )); then
+              echo "ERROR: LOAD segment alignment $alignment is below 16 KiB."
+              exit 1
+            fi
+          done
+
+          echo "Verified: AArch64, no PT_INTERP, no DT_NEEDED, LOAD alignment >= 16 KiB."
+
+      - name: Prepare downloadable files
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          install -m 0755 "target/$TARGET/dist/weavon" "$GITHUB_WORKSPACE/dist/weavon"
+          cat > "$GITHUB_WORKSPACE/dist/BUILD-INFO.txt" <<INFO
+          Project: weavon/weavon
+          Upstream revision: $UPSTREAM_SHA
+          Rust target: $TARGET
+          CPU ABI: AArch64 (Android arm64-v8a instruction set)
+          Linking: fully static musl; no PT_INTERP; no DT_NEEDED
+          ELF LOAD alignment: at least 16 KiB
+          Runtime smoke test: --version under QEMU user-mode
+          INFO
+          cd "$GITHUB_WORKSPACE/dist"
+          sha256sum weavon > weavon.sha256
+          file weavon
+          cat BUILD-INFO.txt
+          cat weavon.sha256
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: weavon-android-arm64-static
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish or update the Android download release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! gh release view android-arm64 >/dev/null 2>&1; then
+            gh release create android-arm64 \
+              --title "Weavon Android ARM64 (static)" \
+              --notes "Static AArch64 build for Android-compatible Linux environments. Rebuilt from weavon/weavon main by this workflow."
+          fi
+          gh release upload android-arm64 \
+            dist/weavon dist/weavon.sha256 dist/BUILD-INFO.txt --clobber
